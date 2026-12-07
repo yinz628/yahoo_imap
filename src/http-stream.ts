@@ -9,6 +9,9 @@ export function sendStreamError(res: Response, error: unknown): void {
   const message = error instanceof Error ? error.message : 'Unknown error';
 
   if (res.headersSent) {
+    if (res.writableEnded || res.destroyed) {
+      return;
+    }
     try {
       res.write(JSON.stringify({ type: 'error', error: message }) + '\n');
       res.end();

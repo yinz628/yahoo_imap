@@ -87,4 +87,55 @@ describe('KeyedMutex', () => {
     await running;
     expect(mutex.isBusy('s')).toBe(false);
   });
+
+  it('reports busy immediately after acquire is called (no microtask window)', async () => {
+    const mutex = new KeyedMutex();
+
+    const acquiring = mutex.acquire('k');
+    expect(mutex.isBusy('k')).toBe(true);
+
+    const release = await acquiring;
+    release();
+    expect(mutex.isBusy('k')).toBe(false);
+  });
+
+  it('a queued task that aborts still releases the lock for later tasks', async () => {
+    const mutex = new KeyedMutex();
+    const order: string[] = [];
+
+    const first = mutex.runExclusive('s', async () => {
+      order.push('first-start');
+      await delay(20);
+      order.push('first-end');
+    });
+
+    const second = mutex.runExclusive('s', async () => {
+      // Simulates a handler that detects a disconnected client and returns early.
+      order.push('second-aborted');
+    });
+
+    const third = mutex.runExclusive('s', async () => {
+      order.push('third');
+    });
+
+    await Promise.all([first, second, third]);
+    expect(order).toEqual(['first-start', 'first-end', 'second-aborted', 'third']);
+  });
+
+  it('does not release the lock early when the client disconnects mid-operation', async () => {
+    const mutex = new KeyedMutex();
+    let operationFinished = false;
+
+    const first = mutex.runExclusive('s', async () => {
+      await delay(30);
+      operationFinished = true;
+    });
+
+    const second = mutex.runExclusive('s', async () => {
+      // Must only run after the first task's finally block.
+      expect(operationFinished).toBe(true);
+    });
+
+    await Promise.all([first, second]);
+  });
 });

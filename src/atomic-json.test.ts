@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { promises as fs } from 'fs';
 import { mkdtempSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { join, sep } from 'path';
 import { writeJsonAtomic } from './atomic-json.js';
 
 describe('writeJsonAtomic', () => {
@@ -60,5 +60,22 @@ describe('writeJsonAtomic', () => {
 
     await writeJsonAtomic(target, { recovered: true });
     expect(JSON.parse(await fs.readFile(target, 'utf-8'))).toEqual({ recovered: true });
+  });
+
+  it('serializes equivalent paths that resolve to the same file', async () => {
+    const alias = `${dir}${sep}sub${sep}..${sep}data.json`;
+
+    const writes = [
+      ...Array.from({ length: 25 }, (_, i) => writeJsonAtomic(target, { seq: i })),
+      ...Array.from({ length: 25 }, (_, i) => writeJsonAtomic(alias, { seq: 100 + i })),
+    ];
+
+    await Promise.all(writes);
+
+    const parsed = JSON.parse(await fs.readFile(target, 'utf-8'));
+    expect(parsed.seq).toBe(124);
+
+    const leftovers = (await fs.readdir(dir)).filter((name) => name.endsWith('.tmp'));
+    expect(leftovers).toEqual([]);
   });
 });

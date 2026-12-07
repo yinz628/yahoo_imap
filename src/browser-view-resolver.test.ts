@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { lookup } from 'dns/promises';
 import { EmailParser } from './parser.js';
-import { isPrivateIp, resolveBrowserViewSearchableText } from './browser-view-resolver.js';
+import { isPrivateIp, isPublicHttpsUrl, parseIPv6, readTextWithLimit, resolveBrowserViewSearchableText } from './browser-view-resolver.js';
 
 vi.mock('dns/promises', () => ({
   lookup: vi.fn(),
@@ -135,6 +135,33 @@ describe('resolveBrowserViewSearchableText', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(searchable).toContain('Code SAVE20');
   });
+
+  it('blocks a redirect to an IPv4-mapped IPv6 address and cancels its body', async () => {
+    let redirectCancelled = false;
+    const redirectBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('redirecting'));
+      },
+      cancel() {
+        redirectCancelled = true;
+      },
+    });
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(redirectBody, {
+        status: 302,
+        headers: { location: 'https://[::ffff:127.0.0.1]/admin' },
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const base = 'View this email in a browser https://click.email.bloomingdales.com/?qs=test';
+    const searchable = await resolveBrowserViewSearchableText(base, undefined, parser, true);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(redirectCancelled).toBe(true);
+    expect(searchable).toBe(base);
+  });
 });
 
 describe('isPrivateIp', () => {
@@ -161,5 +188,80 @@ describe('isPrivateIp', () => {
     for (const address of ['8.8.8.8', '93.184.216.34', '172.32.0.1', '2606:4700:4700::1111']) {
       expect(isPrivateIp(address), address).toBe(false);
     }
+  });
+});
+
+describe('parseIPv6', () => {
+  it('expands compressed and dotted-quad forms to 8 hextets', () => {
+    expect(parseIPv6('::1')).toEqual([0, 0, 0, 0, 0, 0, 0, 1]);
+    expect(parseIPv6('::ffff:7f00:1')).toEqual([0, 0, 0, 0, 0, 0xffff, 0x7f00, 1]);
+    expect(parseIPv6('::ffff:127.0.0.1')).toEqual([0, 0, 0, 0, 0, 0xffff, 0x7f00, 1]);
+    expect(parseIPv6('2001:db8::1')).toEqual([0x2001, 0x0db8, 0, 0, 0, 0, 0, 1]);
+    expect(parseIPv6('2606:4700:4700:0000:0000:0000:0000:1111')).toEqual([
+      0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111,
+    ]);
+  });
+
+  it('rejects zone ids and malformed input', () => {
+    expect(parseIPv6('fe80::1%eth0')).toBeNull();
+    expect(parseIPv6('1:2:3')).toBeNull();
+    expect(parseIPv6('1::2::3')).toBeNull();
+    expect(parseIPv6('gggg::1')).toBeNull();
+  });
+});
+
+describe('isPublicHttpsUrl IPv6', () => {
+  const blockedUrls = [
+    'https://[::ffff:127.0.0.1]/',
+    'https://[::ffff:10.0.0.1]/',
+    'https://[::ffff:169.254.169.254]/',
+    'https://[::ffff:192.168.1.1]/',
+    'https://[0:0:0:0:0:0:0:1]/',
+    'https://[ff02::1]/',
+    'https://[64:ff9b::127.0.0.1]/',
+    'https://[100::1]/',
+    'https://[2001:db8::1]/',
+    'https://[fc00::1]/',
+    'https://[fe80::1]/',
+    'https://[fec0::1]/',
+    'https://[2002:c0a8:0101::1]/',
+  ];
+
+  for (const url of blockedUrls) {
+    it(`rejects ${url}`, async () => {
+      expect(await isPublicHttpsUrl(new URL(url))).toBe(false);
+    });
+  }
+
+  it('allows a public IPv6 literal', async () => {
+    expect(await isPublicHttpsUrl(new URL('https://[2606:4700:4700::1111]/'))).toBe(true);
+    expect(
+      await isPublicHttpsUrl(new URL('https://[2606:4700:4700:0000:0000:0000:0000:1111]/'))
+    ).toBe(true);
+  });
+});
+
+describe('readTextWithLimit', () => {
+  it('stops at the byte limit and cancels the stream', async () => {
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('abcdefghij'));
+        // Intentionally left open so the reader must cancel.
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    const response = new Response(stream);
+    const text = await readTextWithLimit(response, 4);
+
+    expect(text).toBe('abcd');
+    expect(cancelled).toBe(true);
+  });
+
+  it('returns a short body unchanged', async () => {
+    expect(await readTextWithLimit(new Response('hello'), 100)).toBe('hello');
   });
 });

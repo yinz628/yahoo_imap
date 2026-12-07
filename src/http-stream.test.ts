@@ -35,6 +35,22 @@ describe('sendStreamError', () => {
     );
     expect(res.end).toHaveBeenCalled();
   });
+
+  it('does not write when the response already ended or was destroyed', () => {
+    const ended = makeRes(true);
+    ended.writableEnded = true;
+
+    sendStreamError(ended, new Error('too late'));
+    expect(ended.write).not.toHaveBeenCalled();
+    expect(ended.end).not.toHaveBeenCalled();
+
+    const destroyed = makeRes(true);
+    destroyed.destroyed = true;
+
+    sendStreamError(destroyed, new Error('client gone'));
+    expect(destroyed.write).not.toHaveBeenCalled();
+    expect(destroyed.end).not.toHaveBeenCalled();
+  });
 });
 
 describe('createAbortGuard', () => {

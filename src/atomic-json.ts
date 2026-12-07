@@ -5,39 +5,24 @@
  * then renamed over the target. On POSIX and Windows NTFS a rename over an
  * existing file is atomic, so readers never observe a truncated document.
  *
- * Writes to the same path are serialized through an in-process queue, which
- * prevents two concurrent handlers from racing on the same file.
+ * Writes to the same resolved path are serialized through a KeyedMutex, which
+ * prevents two concurrent handlers from racing on the same file even when one
+ * uses a relative and the other an absolute path.
  */
 import { promises as fs } from 'fs';
-import { basename, dirname, join } from 'path';
+import { basename, dirname, join, resolve } from 'path';
 import { randomUUID } from 'crypto';
+import { KeyedMutex } from './async-lock.js';
 
-const writeQueues = new Map<string, Promise<void>>();
+const fileLocks = new KeyedMutex();
 
 export async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
   // Serialize before touching the filesystem: a circular structure or BigInt
   // throws here and leaves the existing file untouched.
   const serialized = JSON.stringify(data, null, 2);
+  const lockKey = resolve(filePath);
 
-  const previous = writeQueues.get(filePath) ?? Promise.resolve();
-
-  let release!: () => void;
-  const current = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const tail = previous.then(() => current);
-  writeQueues.set(filePath, tail);
-
-  await previous.catch(() => undefined);
-
-  try {
-    await writeAtomicNow(filePath, serialized);
-  } finally {
-    release();
-    if (writeQueues.get(filePath) === tail) {
-      writeQueues.delete(filePath);
-    }
-  }
+  await fileLocks.runExclusive(lockKey, () => writeAtomicNow(filePath, serialized));
 }
 
 async function writeAtomicNow(filePath: string, content: string): Promise<void> {

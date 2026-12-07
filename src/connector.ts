@@ -1,22 +1,22 @@
 // IMAP Connector - Manages connection to email servers (Yahoo, Gmail, etc.)
 import { ImapFlow } from 'imapflow';
-import type { 
-  IMAPConfig, 
-  ConnectionOptions, 
-  ConnectionResult, 
-  EmailProvider, 
-  IMAPServerSettings, 
-  ProviderConnectionOptions 
+import type {
+  IMAPConfig,
+  ConnectionOptions,
+  ConnectionResult,
+  EmailProvider,
+  IMAPServerSettings,
+  ProviderConnectionOptions
 } from './types.js';
 import { ErrorClassifier, ErrorType } from './error-classifier.js';
 
 // Re-export types for convenience
-export type { 
-  ConnectionOptions, 
-  ConnectionResult, 
-  EmailProvider, 
-  IMAPServerSettings, 
-  ProviderConnectionOptions 
+export type {
+  ConnectionOptions,
+  ConnectionResult,
+  EmailProvider,
+  IMAPServerSettings,
+  ProviderConnectionOptions
 };
 
 /**
@@ -81,7 +81,7 @@ export function getIMAPSettings(provider: EmailProvider): IMAPServerSettings {
 export function detectEmailProvider(email: string): EmailProvider {
   const domain = email.split('@')[1]?.toLowerCase();
   if (!domain) return 'yahoo';
-  
+
   if (domain.includes('yahoo') || domain.includes('ymail') || domain.includes('rocketmail')) {
     return 'yahoo';
   }
@@ -165,7 +165,7 @@ export class IMAPConnector {
   /**
    * Calculate retry delay using exponential backoff
    * Formula: min(baseDelay * 2^(attempt-1), maxDelay)
-   * 
+   *
    * @param attempt - Current retry attempt number (1-based)
    * @returns Delay in milliseconds
    */
@@ -178,7 +178,7 @@ export class IMAPConnector {
 
   /**
    * Connect to Yahoo Mail server using IMAP with retry logic.
-   * 
+   *
    * @param config - IMAP configuration with credentials
    * @returns ConnectionResult with success status and connection or error
    */
@@ -207,7 +207,7 @@ export class IMAPConnector {
       if (lastError) {
         const errorType = this.errorClassifier.classify(lastError);
         const strategy = this.errorClassifier.getRecoveryStrategy(errorType, attempt);
-        
+
         // Don't retry if strategy says so
         if (!strategy.shouldRetry) {
           return {
@@ -215,7 +215,7 @@ export class IMAPConnector {
             error: `${lastError.message}. ${strategy.userMessage}`,
           };
         }
-        
+
         // Check if we've exceeded max attempts for this error type
         if (attempt >= strategy.maxAttempts) {
           return {
@@ -223,14 +223,15 @@ export class IMAPConnector {
             error: `${lastError.message}. 已达到最大重试次数。`,
           };
         }
-        
+
         // Wait before retry. Backoff and caps come from the provider profile;
         // rate limiting keeps its dedicated (longer) delay.
         if (attempt < this.options.maxRetries) {
           const delayMs = errorType === ErrorType.RATE_LIMIT
             ? strategy.delay
             : this.calculateRetryDelay(attempt);
-          console.log(`[IMAPConnector] ${strategy.userMessage} (尝试 ${attempt}/${strategy.maxAttempts}, ${delayMs}ms 后重试)`);
+          const effectiveMaxAttempts = Math.min(this.options.maxRetries, strategy.maxAttempts);
+          console.log(`[IMAPConnector] ${strategy.userMessage} (尝试 ${attempt}/${effectiveMaxAttempts}, ${delayMs}ms 后重试)`);
           await this.delay(delayMs);
         }
       }
@@ -287,6 +288,9 @@ export class IMAPConnector {
       // Attempt to connect with timeout. The timer must always be cleared,
       // otherwise every retry leaves a stray timer behind.
       const connectPromise = this.client.connect();
+      // A timed-out connect may reject later; keep it handled so it cannot
+      // surface as an unhandled rejection.
+      void connectPromise.catch(() => undefined);
       let timeoutId: NodeJS.Timeout | undefined;
       const timeoutPromise = new Promise<never>((_, reject) => {
         timeoutId = setTimeout(
@@ -309,8 +313,17 @@ export class IMAPConnector {
         connection: this.client,
       };
     } catch (error) {
+      // Abort a half-open client left behind by a timeout or handshake error.
+      try {
+        this.client?.close();
+      } catch {
+        // Ignore close errors
+      }
+      this.client = null;
+      this.connectionHealthy = false;
+
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      
+
       // Determine error type based on error message
       if (this.isAuthenticationError(errorMessage)) {
         const authError = new AuthenticationError(
@@ -412,7 +425,7 @@ export class IMAPConnector {
    */
   startKeepAlive(): void {
     this.stopKeepAlive(); // Clear any existing timer
-    
+
     this.keepAliveTimer = setInterval(async () => {
       if (this.client && this.connectionHealthy) {
         try {
@@ -428,6 +441,22 @@ export class IMAPConnector {
   }
 
   /**
+   * Synchronously close the underlying socket and mark the connector
+   * unhealthy. Used to abort a command that has exceeded its timeout so the
+   * same connection is not handed to the next queued request.
+   */
+  forceClose(): void {
+    this.stopKeepAlive();
+    this.connectionHealthy = false;
+    try {
+      this.client?.close();
+    } catch {
+      // Ignore close errors
+    }
+    this.client = null;
+  }
+
+  /**
    * Stop keep-alive mechanism
    */
   stopKeepAlive(): void {
@@ -440,7 +469,7 @@ export class IMAPConnector {
   /**
    * List all available mail folders.
    * Must be connected before calling this method.
-   * 
+   *
    * @returns Array of folder names
    * @throws Error if not connected
    */
@@ -457,7 +486,7 @@ export class IMAPConnector {
     try {
       const folders: string[] = [];
       const list = await this.client.list();
-      
+
       for (const folder of list) {
         folders.push(folder.path);
       }
@@ -472,7 +501,7 @@ export class IMAPConnector {
 
   /**
    * Get the current IMAP connection.
-   * 
+   *
    * @returns The ImapFlow client or null if not connected
    */
   getConnection(): ImapFlow | null {
@@ -481,7 +510,7 @@ export class IMAPConnector {
 
   /**
    * Check if currently connected.
-   * 
+   *
    * @returns true if connected, false otherwise
    */
   isConnected(): boolean {
@@ -504,7 +533,7 @@ export class IMAPConnector {
 
   /**
    * Determine if an error message indicates an authentication failure.
-   * 
+   *
    * @param message - Error message to check
    * @returns true if this is an authentication error
    */

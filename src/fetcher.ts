@@ -19,19 +19,19 @@ export function normalizeQuotes(text: string): string {
  */
 export function getSubjectVariants(subject: string): string[] {
   const variants = new Set<string>();
-  
+
   // Original
   variants.add(subject);
-  
+
   // Normalized (special → regular)
   variants.add(normalizeQuotes(subject));
-  
+
   // Convert regular quotes to special (right single quote is most common)
   variants.add(subject.replace(/'/g, '\u2019'));
-  
+
   // Normalized then convert to special
   variants.add(normalizeQuotes(subject).replace(/'/g, '\u2019'));
-  
+
   return [...variants];
 }
 
@@ -43,7 +43,7 @@ export class EmailFetcher {
   /**
    * Build IMAP search criteria from FetchFilter.
    * Converts our filter format to IMAP search query format.
-   * 
+   *
    * @param filter - The fetch filter to convert
    * @param subjectOverride - Optional subject override for variant searching
    * @returns IMAP search object
@@ -76,7 +76,7 @@ export class EmailFetcher {
 
   /**
    * Get the folder name from filter, defaulting to INBOX.
-   * 
+   *
    * @param filter - The fetch filter
    * @returns Folder name to use
    */
@@ -88,14 +88,14 @@ export class EmailFetcher {
    * Count the number of emails matching the filter criteria.
    * Useful for progress tracking.
    * Tries multiple subject variants to handle different quote encodings.
-   * 
+   *
    * @param connection - Active IMAP connection
    * @param filter - Filter criteria
    * @returns Number of matching emails
    */
   async count(connection: ImapFlow, filter: FetchFilter): Promise<number> {
     const folder = this.getFolder(filter);
-    
+
     // Open the mailbox in read-only mode
     await connection.mailboxOpen(folder, { readOnly: true });
 
@@ -103,7 +103,7 @@ export class EmailFetcher {
       // If no subject filter, use standard search
       if (!filter.subject) {
         const searchCriteria = this.buildSearchCriteria(filter);
-        
+
         // If no filters specified, return total message count
         if (Object.keys(searchCriteria).length === 0) {
           const status = await connection.status(folder, { messages: true });
@@ -113,11 +113,11 @@ export class EmailFetcher {
         const uids = await connection.search(searchCriteria, { uid: true });
         return uids === false ? 0 : uids.length;
       }
-      
+
       // Try multiple subject variants to handle different quote encodings
       const subjectVariants = getSubjectVariants(filter.subject);
       const allUids = new Set<number>();
-      
+
       for (const variant of subjectVariants) {
         const searchCriteria = this.buildSearchCriteria(filter, variant);
         const uids = await connection.search(searchCriteria, { uid: true });
@@ -125,7 +125,7 @@ export class EmailFetcher {
           uids.forEach(uid => allUids.add(uid));
         }
       }
-      
+
       return allUids.size;
     } finally {
       // Close the mailbox
@@ -137,30 +137,30 @@ export class EmailFetcher {
    * Fetch emails matching the filter criteria as an async generator.
    * Yields RawEmail objects one at a time for memory efficiency.
    * Tries multiple subject variants to handle different quote encodings.
-   * 
+   *
    * IMPORTANT: When breaking out of the loop early, the mailbox will be closed
    * automatically. However, if you need to perform another operation immediately
    * after, you may need to wait a moment for the connection to stabilize.
-   * 
+   *
    * @param connection - Active IMAP connection
    * @param filter - Filter criteria
    * @yields RawEmail objects
    */
   async *fetch(connection: ImapFlow, filter: FetchFilter): AsyncGenerator<RawEmail> {
     const folder = this.getFolder(filter);
-    
+
     // Open the mailbox in read-only mode
     await connection.mailboxOpen(folder, { readOnly: true });
 
     try {
       // Determine which messages to fetch
       let range: string;
-      
+
       // Check if we have any filters
       const hasSubjectFilter = !!filter.subject;
       const baseSearchCriteria = this.buildSearchCriteria({ ...filter, subject: undefined });
       const hasOtherFilters = Object.keys(baseSearchCriteria).length > 0;
-      
+
       if (!hasSubjectFilter && !hasOtherFilters) {
         // No filters - fetch all messages
         range = '1:*';
@@ -168,7 +168,7 @@ export class EmailFetcher {
         // Try multiple subject variants to handle different quote encodings
         const subjectVariants = getSubjectVariants(filter.subject!);
         const allUids = new Set<number>();
-        
+
         for (const variant of subjectVariants) {
           const searchCriteria = this.buildSearchCriteria(filter, variant);
           const uids = await connection.search(searchCriteria, { uid: true });
@@ -176,7 +176,7 @@ export class EmailFetcher {
             uids.forEach(uid => allUids.add(uid));
           }
         }
-        
+
         if (allUids.size === 0) {
           return; // No matching messages
         }
@@ -226,24 +226,24 @@ export class EmailFetcher {
   /**
    * Get all UIDs matching the filter criteria.
    * Useful for batch processing with resume capability.
-   * 
+   *
    * @param connection - Active IMAP connection
    * @param filter - Filter criteria
    * @returns Array of UIDs sorted in ascending order
    */
   async getMatchingUIDs(connection: ImapFlow, filter: FetchFilter): Promise<number[]> {
     const folder = this.getFolder(filter);
-    
+
     // Open the mailbox in read-only mode
     await connection.mailboxOpen(folder, { readOnly: true });
 
     try {
       let allUids: number[] = [];
-      
+
       if (!filter.subject) {
         // No subject filter - use standard search
         const searchCriteria = this.buildSearchCriteria(filter);
-        
+
         if (Object.keys(searchCriteria).length === 0) {
           // No filters - get all UIDs
           const uids = await connection.search({}, { uid: true });
@@ -256,7 +256,7 @@ export class EmailFetcher {
         // Try multiple subject variants to handle different quote encodings
         const subjectVariants = getSubjectVariants(filter.subject);
         const uidSet = new Set<number>();
-        
+
         for (const variant of subjectVariants) {
           const searchCriteria = this.buildSearchCriteria(filter, variant);
           const uids = await connection.search(searchCriteria, { uid: true });
@@ -264,10 +264,10 @@ export class EmailFetcher {
             uids.forEach(uid => uidSet.add(uid));
           }
         }
-        
+
         allUids = [...uidSet];
       }
-      
+
       // Sort UIDs in ascending order for consistent processing
       return allUids.sort((a, b) => a - b);
     } finally {
@@ -278,7 +278,7 @@ export class EmailFetcher {
   /**
    * Fetch emails by specific UIDs.
    * Useful for batch processing with resume capability.
-   * 
+   *
    * @param connection - Active IMAP connection
    * @param folder - Folder name
    * @param uids - Array of UIDs to fetch
@@ -290,7 +290,7 @@ export class EmailFetcher {
     }
 
     const results: RawEmail[] = [];
-    
+
     // Open the mailbox in read-only mode
     await connection.mailboxOpen(folder, { readOnly: true });
 
@@ -332,7 +332,7 @@ export class EmailFetcher {
   /**
    * Fetch a limited number of emails matching the filter criteria.
    * This is safer than using fetch() with a break statement.
-   * 
+   *
    * @param connection - Active IMAP connection
    * @param filter - Filter criteria
    * @param limit - Maximum number of emails to fetch
@@ -341,18 +341,18 @@ export class EmailFetcher {
   async fetchLimited(connection: ImapFlow, filter: FetchFilter, limit: number): Promise<RawEmail[]> {
     const folder = this.getFolder(filter);
     const results: RawEmail[] = [];
-    
+
     // Open the mailbox in read-only mode
     await connection.mailboxOpen(folder, { readOnly: true });
 
     try {
       // Search for matching UIDs
       let allUids: number[] = [];
-      
+
       if (!filter.subject) {
         // No subject filter - use standard search
         const searchCriteria = this.buildSearchCriteria(filter);
-        
+
         if (Object.keys(searchCriteria).length === 0) {
           // No filters - get all UIDs
           const uids = await connection.search({}, { uid: true });
@@ -365,7 +365,7 @@ export class EmailFetcher {
         // Try multiple subject variants to handle different quote encodings
         const subjectVariants = getSubjectVariants(filter.subject);
         const uidSet = new Set<number>();
-        
+
         for (const variant of subjectVariants) {
           const searchCriteria = this.buildSearchCriteria(filter, variant);
           const uids = await connection.search(searchCriteria, { uid: true });
@@ -373,10 +373,10 @@ export class EmailFetcher {
             uids.forEach(uid => uidSet.add(uid));
           }
         }
-        
+
         allUids = [...uidSet];
       }
-      
+
       if (allUids.length === 0) {
         return results;
       }
@@ -408,7 +408,7 @@ export class EmailFetcher {
 
   /**
    * Convert an IMAP FetchMessageObject to our RawEmail format.
-   * 
+   *
    * @param message - IMAP message object
    * @returns RawEmail or null if conversion fails
    */
@@ -445,7 +445,7 @@ export class EmailFetcher {
 /**
  * Filter emails in memory based on FetchFilter criteria.
  * This is useful for testing and for additional filtering beyond IMAP capabilities.
- * 
+ *
  * @param emails - Array of RawEmail to filter
  * @param filter - Filter criteria
  * @returns Filtered array of RawEmail
@@ -488,19 +488,19 @@ export function filterEmails(emails: RawEmail[], filter: FetchFilter): RawEmail[
 export class EmailDeleter {
   /**
    * Get UIDs of emails matching the filter criteria.
-   * 
+   *
    * @param connection - Active IMAP connection
    * @param filter - Filter criteria
    * @returns Array of UIDs
    */
   async getMatchingUIDs(connection: ImapFlow, filter: FetchFilter): Promise<number[]> {
     const folder = filter.folder || 'INBOX';
-    
+
     await connection.mailboxOpen(folder, { readOnly: true });
 
     try {
       const criteria: SearchObject = {};
-      
+
       if (filter.dateFrom) {
         criteria.since = filter.dateFrom;
       }
@@ -538,30 +538,30 @@ export class EmailDeleter {
    * Delete emails by moving them to Trash folder.
    * For Gmail, uses messageMove to [Gmail]/Trash.
    * For Yahoo and other providers, uses messageMove to Trash folder.
-   * 
+   *
    * @param connection - Active IMAP connection
    * @param filter - Filter criteria for emails to delete
    * @param onProgress - Optional callback for progress updates
    * @returns Number of emails deleted
    */
   async deleteEmails(
-    connection: ImapFlow, 
+    connection: ImapFlow,
     filter: FetchFilter,
     onProgress?: (deleted: number, total: number) => void,
-    options?: { uids?: number[] }
+    options?: { uids?: number[]; shouldAbort?: () => boolean }
   ): Promise<{ deleted: number; errors: number }> {
     const folder = filter.folder || 'INBOX';
-    
+
     // Reuse UIDs from the caller when available; otherwise search once.
     const uids = options?.uids ?? await this.getMatchingUIDs(connection, filter);
-    
+
     if (uids.length === 0) {
       return { deleted: 0, errors: 0 };
     }
 
     // Get trash folder name for this provider
     const trashFolder = await this.getTrashFolderName(connection);
-    
+
     console.log(`[Deleter] Trash folder: ${trashFolder}`);
 
     if (!trashFolder) {
@@ -579,16 +579,20 @@ export class EmailDeleter {
       // Process in batches of 50 to avoid timeout
       const batchSize = 50;
       for (let i = 0; i < uids.length; i += batchSize) {
+        if (options?.shouldAbort?.()) {
+          break;
+        }
+
         const batch = uids.slice(i, i + batchSize);
         const range = batch.join(',');
-        
+
         try {
           // Always use messageMove to Trash folder (safer than messageDelete)
           await connection.messageMove(range, trashFolder, { uid: true });
           console.log(`[Deleter] Moved ${batch.length} emails to ${trashFolder}`);
           deleted += batch.length;
-          
-          if (onProgress) {
+
+          if (onProgress && !options?.shouldAbort?.()) {
             onProgress(deleted, uids.length);
           }
         } catch (error) {
@@ -606,7 +610,7 @@ export class EmailDeleter {
   /**
    * Get the trash folder name for the current connection.
    * Different email providers use different folder names.
-   * 
+   *
    * @param connection - Active IMAP connection
    * @returns Trash folder name or null if not found
    */
@@ -628,24 +632,24 @@ export class EmailDeleter {
     try {
       const folders = await connection.list();
       const folderPaths = folders.map(f => f.path);
-      
+
       // Find the first matching trash folder
       for (const trashName of trashFolderNames) {
         if (folderPaths.includes(trashName)) {
           return trashName;
         }
       }
-      
+
       // Try to find any folder with "trash" or "deleted" in the name (case-insensitive)
       // Note: Exclude "spam" and "junk" folders as they are different from trash
       for (const folder of folders) {
         const lowerPath = folder.path.toLowerCase();
-        if ((lowerPath.includes('trash') || lowerPath.includes('deleted') || lowerPath.includes('垃圾桶') || lowerPath.includes('已删除')) 
+        if ((lowerPath.includes('trash') || lowerPath.includes('deleted') || lowerPath.includes('垃圾桶') || lowerPath.includes('已删除'))
             && !lowerPath.includes('spam') && !lowerPath.includes('junk') && !lowerPath.includes('垃圾邮件')) {
           return folder.path;
         }
       }
-      
+
       return null;
     } catch (error) {
       console.error('[Deleter] Error listing folders:', error);
@@ -655,25 +659,25 @@ export class EmailDeleter {
 
   /**
    * Empty the Trash folder (permanently delete all emails in Trash).
-   * 
+   *
    * @param connection - Active IMAP connection
    * @returns Number of emails permanently deleted
    */
   async emptyTrash(connection: ImapFlow): Promise<{ deleted: number; errors: number }> {
     // Find the trash folder name
     const trashFolder = await this.getTrashFolderName(connection);
-    
+
     if (!trashFolder) {
       console.log('[Deleter] No trash folder found');
       return { deleted: 0, errors: 0 };
     }
-    
+
     console.log(`[Deleter] Using trash folder: ${trashFolder}`);
-    
+
     // Get count of emails in Trash
     const status = await connection.status(trashFolder, { messages: true });
     const totalInTrash = status.messages || 0;
-    
+
     if (totalInTrash === 0) {
       return { deleted: 0, errors: 0 };
     }
@@ -687,7 +691,7 @@ export class EmailDeleter {
     try {
       // Get all UIDs in Trash
       const uids = await connection.search({}, { uid: true });
-      
+
       if (uids === false || uids.length === 0) {
         return { deleted: 0, errors: 0 };
       }
@@ -697,7 +701,7 @@ export class EmailDeleter {
       for (let i = 0; i < uids.length; i += batchSize) {
         const batch = uids.slice(i, i + batchSize);
         const range = batch.join(',');
-        
+
         try {
           // Permanently delete (EXPUNGE)
           await connection.messageDelete(range, { uid: true });
@@ -716,19 +720,19 @@ export class EmailDeleter {
 
   /**
    * Get count of emails in Trash folder.
-   * 
+   *
    * @param connection - Active IMAP connection
    * @returns Number of emails in Trash, or -1 if trash folder not found
    */
   async getTrashCount(connection: ImapFlow): Promise<number> {
     // Find the trash folder name
     const trashFolder = await this.getTrashFolderName(connection);
-    
+
     if (!trashFolder) {
       console.log('[Deleter] No trash folder found');
       return -1; // Return -1 to indicate no trash folder
     }
-    
+
     console.log(`[Deleter] Using trash folder: ${trashFolder}`);
     const status = await connection.status(trashFolder, { messages: true });
     return status.messages || 0;

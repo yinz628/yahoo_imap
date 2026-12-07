@@ -1,9 +1,9 @@
 /**
  * Regex Generator Service
- * 
+ *
  * Provides functions for generating, escaping, and validating regex patterns
  * for discount code extraction workflow.
- * 
+ *
  * Requirements: 3.1, 3.2, 3.3, 3.5, 3.6, 4.4
  */
 
@@ -39,10 +39,10 @@ const REGEX_SPECIAL_CHARS = /[.*+?^${}()|[\]\\]/g;
 
 /**
  * Escapes special regex characters in a string.
- * 
+ *
  * @param input - The string to escape
  * @returns The escaped string safe for use in a regex pattern
- * 
+ *
  * Requirements: 3.2
  */
 export function escapeSpecialChars(input: string): string {
@@ -52,21 +52,21 @@ export function escapeSpecialChars(input: string): string {
 /**
  * Generates a regex pattern from a target string.
  * Returns both a literal pattern and suggestions for generalized patterns.
- * 
+ *
  * @param target - The target string to generate a pattern for
  * @returns GeneratedPattern with literal match and suggestions
- * 
+ *
  * Requirements: 3.1, 3.3
  */
 export function generateFromTarget(target: string): GeneratedPattern {
   // A whitespace-only target escapes to whitespace, which validateRegex
   // intentionally rejects as "empty". Emit explicit whitespace escapes so
   // the literal pattern stays valid and still matches the original target.
-  const literal = target.trim() === ''
+  const literal = target.length > 0 && target.trim() === ''
     ? escapeWhitespaceOnly(target)
     : escapeSpecialChars(target);
   const suggestions = suggestPatterns(target);
-  
+
   return {
     literal,
     suggestions,
@@ -74,7 +74,7 @@ export function generateFromTarget(target: string): GeneratedPattern {
 }
 
 function escapeWhitespaceOnly(input: string): string {
-  return input.replace(/[ \t\n\r\f\v]/g, (char) => {
+  return Array.from(input, (char) => {
     switch (char) {
       case ' ':
         return '\\x20';
@@ -88,26 +88,36 @@ function escapeWhitespaceOnly(input: string): string {
         return '\\f';
       case '\v':
         return '\\v';
-      default:
-        return char;
+      default: {
+        const code = char.codePointAt(0)!;
+        if (code <= 0xffff) {
+          return `\\u${code.toString(16).padStart(4, '0')}`;
+        }
+        // Encode astral characters as UTF-16 surrogate escapes so the literal
+        // compiles without requiring the `u` flag.
+        const offset = code - 0x10000;
+        const high = 0xd800 + (offset >> 10);
+        const low = 0xdc00 + (offset & 0x3ff);
+        return `\\u${high.toString(16).padStart(4, '0')}\\u${low.toString(16).padStart(4, '0')}`;
+      }
     }
-  });
+  }).join('');
 }
 
 /**
  * Suggests generalized regex patterns based on the target string.
  * Identifies common patterns like alphanumeric codes, numbers, etc.
  * Also detects context prefixes like "Use code:", "代码:", etc.
- * 
+ *
  * @param target - The target string to analyze
  * @returns Array of pattern suggestions
- * 
+ *
  * Requirements: 3.3
  */
 export function suggestPatterns(target: string): PatternSuggestion[] {
   const suggestions: PatternSuggestion[] = [];
   const trimmedTarget = target.trim();
-  
+
   // ========== Check for prefix patterns (e.g., "Use code: ABC123") ==========
   // Common prefixes in English and Chinese
   const prefixPatterns = [
@@ -125,13 +135,13 @@ export function suggestPatterns(target: string): PatternSuggestion[] {
     // Chinese prefixes
     { regex: /^(?:优惠码|折扣码|代码|兑换码|验证码|激活码|礼品码)[：:\s]+(.+)$/i, prefix: '(?:优惠码|折扣码|代码|兑换码|验证码|激活码|礼品码)[：:\\s]+', name: '中文优惠码' },
   ];
-  
+
   for (const { regex, prefix, name } of prefixPatterns) {
     const match = trimmedTarget.match(regex);
     if (match && match[1]) {
       const codeValue = match[1].trim();
       const codeLen = codeValue.length;
-      
+
       // Check if the code part is alphanumeric
       if (/^[A-Z0-9]+$/i.test(codeValue)) {
         // Add pattern with named capture group
@@ -140,7 +150,7 @@ export function suggestPatterns(target: string): PatternSuggestion[] {
           description: `${name} 格式，精确 ${codeLen} 位代码 (带命名捕获组)`,
           confidence: 0.98,
         });
-        
+
         // Add flexible length pattern
         const minLen = Math.max(codeLen - 2, 4);
         const maxLen = codeLen + 4;
@@ -149,7 +159,7 @@ export function suggestPatterns(target: string): PatternSuggestion[] {
           description: `${name} 格式，${minLen}-${maxLen} 位代码`,
           confidence: 0.95,
         });
-        
+
         // Add generic pattern for any code after prefix
         suggestions.push({
           pattern: `${prefix}(?<code>[A-Z0-9]+)`,
@@ -157,7 +167,7 @@ export function suggestPatterns(target: string): PatternSuggestion[] {
           confidence: 0.85,
         });
       }
-      
+
       // Return early since we found a prefix pattern
       if (suggestions.length > 0) {
         suggestions.sort((a, b) => b.confidence - a.confidence);
@@ -165,7 +175,7 @@ export function suggestPatterns(target: string): PatternSuggestion[] {
       }
     }
   }
-  
+
   // ========== Universal code prefix pattern ==========
   // Pattern that matches multiple common prefixes
   suggestions.push({
@@ -173,25 +183,25 @@ export function suggestPatterns(target: string): PatternSuggestion[] {
     description: '通用优惠码格式 (支持中英文前缀，带命名捕获组)',
     confidence: 0.92,
   });
-  
+
   // ========== Check for pure alphanumeric code ==========
   if (/^[A-Z0-9]+$/i.test(trimmedTarget)) {
     const len = trimmedTarget.length;
-    
+
     // Named capture group pattern
     suggestions.push({
       pattern: `(?<code>[A-Z0-9]{${len}})`,
       description: `精确 ${len} 位字母数字代码 (带命名捕获组)`,
       confidence: 0.9,
     });
-    
+
     // Exact length alphanumeric
     suggestions.push({
       pattern: `[A-Z0-9]{${len}}`,
       description: `精确匹配 ${len} 位字母数字组合`,
       confidence: 0.85,
     });
-    
+
     // Flexible length alphanumeric with named group
     const minLen = Math.max(len - 2, 4);
     const maxLen = len + 4;
@@ -200,7 +210,7 @@ export function suggestPatterns(target: string): PatternSuggestion[] {
       description: `${minLen}-${maxLen} 位代码 (带命名捕获组)`,
       confidence: 0.8,
     });
-    
+
     // Check for specific patterns
     // Pattern: Letters followed by numbers (e.g., ABC123)
     if (/^[A-Z]+[0-9]+$/i.test(trimmedTarget)) {
@@ -214,7 +224,7 @@ export function suggestPatterns(target: string): PatternSuggestion[] {
         });
       }
     }
-    
+
     // Pattern: Numbers followed by letters (e.g., 123ABC)
     if (/^[0-9]+[A-Z]+$/i.test(trimmedTarget)) {
       const numberMatch = trimmedTarget.match(/^[0-9]+/);
@@ -227,7 +237,7 @@ export function suggestPatterns(target: string): PatternSuggestion[] {
         });
       }
     }
-    
+
     // Pattern: Letters-Numbers-Letters (e.g., AB123CD)
     if (/^[A-Z]+[0-9]+[A-Z]+$/i.test(trimmedTarget)) {
       suggestions.push({
@@ -237,7 +247,7 @@ export function suggestPatterns(target: string): PatternSuggestion[] {
       });
     }
   }
-  
+
   // ========== Check for pure numeric ==========
   if (/^\d+$/.test(trimmedTarget)) {
     const len = trimmedTarget.length;
@@ -246,14 +256,14 @@ export function suggestPatterns(target: string): PatternSuggestion[] {
       description: `精确 ${len} 位数字 (带命名捕获组)`,
       confidence: 0.9,
     });
-    
+
     suggestions.push({
       pattern: `\\d{${len}}`,
       description: `精确匹配 ${len} 位数字`,
       confidence: 0.85,
     });
   }
-  
+
   // ========== Check for hyphenated code (e.g., ABC-123-XYZ) ==========
   if (/^[A-Z0-9]+-[A-Z0-9]+(-[A-Z0-9]+)*$/i.test(trimmedTarget)) {
     const parts = trimmedTarget.split('-');
@@ -263,14 +273,14 @@ export function suggestPatterns(target: string): PatternSuggestion[] {
       description: `连字符分隔的代码 (${parts.length} 段，带命名捕获组)`,
       confidence: 0.9,
     });
-    
+
     suggestions.push({
       pattern: `(?<code>[A-Z0-9]+-[A-Z0-9]+(?:-[A-Z0-9]+)*)`,
       description: '连字符分隔的字母数字代码',
       confidence: 0.75,
     });
   }
-  
+
   // ========== Check for percentage (e.g., 50%, 25.5%) ==========
   if (/^\d+(?:\.\d+)?%$/.test(trimmedTarget)) {
     suggestions.push({
@@ -279,7 +289,7 @@ export function suggestPatterns(target: string): PatternSuggestion[] {
       confidence: 0.95,
     });
   }
-  
+
   // ========== Check for currency ==========
   if (/^[\$¥€£][\d,]+(?:\.\d{2})?$/.test(trimmedTarget)) {
     const currencySymbol = trimmedTarget[0];
@@ -288,14 +298,14 @@ export function suggestPatterns(target: string): PatternSuggestion[] {
     else if (currencySymbol === '¥') currencyName = '人民币/日元';
     else if (currencySymbol === '€') currencyName = '欧元';
     else if (currencySymbol === '£') currencyName = '英镑';
-    
+
     suggestions.push({
       pattern: `(?<amount>\\${currencySymbol}[\\d,]+(?:\\.\\d{2})?)`,
       description: `${currencyName}金额 (带命名捕获组)`,
       confidence: 0.9,
     });
   }
-  
+
   // ========== Check for common discount code patterns with prefix ==========
   if (/^(SAVE|OFF|GET|CODE|PROMO|DISCOUNT|FREE|DEAL|SALE|VIP|NEW|FIRST|WELCOME)[A-Z0-9]+$/i.test(trimmedTarget)) {
     const prefixMatch = trimmedTarget.match(/^(SAVE|OFF|GET|CODE|PROMO|DISCOUNT|FREE|DEAL|SALE|VIP|NEW|FIRST|WELCOME)/i);
@@ -308,7 +318,7 @@ export function suggestPatterns(target: string): PatternSuggestion[] {
       });
     }
   }
-  
+
   // ========== Check for UUID-like pattern ==========
   if (/^[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/i.test(trimmedTarget)) {
     suggestions.push({
@@ -317,10 +327,10 @@ export function suggestPatterns(target: string): PatternSuggestion[] {
       confidence: 0.95,
     });
   }
-  
+
   // Sort by confidence descending
   suggestions.sort((a, b) => b.confidence - a.confidence);
-  
+
   // Limit to top 6 suggestions
   return suggestions.slice(0, 6);
 }
@@ -328,11 +338,11 @@ export function suggestPatterns(target: string): PatternSuggestion[] {
 
 /**
  * Validates a regex pattern string.
- * 
+ *
  * @param pattern - The regex pattern to validate
  * @param flags - Optional regex flags (default: '')
  * @returns ValidationResult indicating if the pattern is valid
- * 
+ *
  * Requirements: 3.5, 3.6, 4.4
  */
 export function validateRegex(pattern: string, flags: string = ''): ValidationResult {
@@ -343,7 +353,7 @@ export function validateRegex(pattern: string, flags: string = ''): ValidationRe
       error: 'Regex pattern cannot be empty',
     };
   }
-  
+
   // Validate flags
   const validFlags = /^[gimsuy]*$/;
   if (flags && !validFlags.test(flags)) {
@@ -354,7 +364,7 @@ export function validateRegex(pattern: string, flags: string = ''): ValidationRe
       error: `Invalid regex flags: ${invalidFlags.join(', ')}`,
     };
   }
-  
+
   // Check for duplicate flags
   if (flags) {
     const flagSet = new Set(flags.split(''));
@@ -365,7 +375,7 @@ export function validateRegex(pattern: string, flags: string = ''): ValidationRe
       };
     }
   }
-  
+
   // Try to compile the regex
   try {
     new RegExp(pattern, flags);
@@ -381,12 +391,12 @@ export function validateRegex(pattern: string, flags: string = ''): ValidationRe
 
 /**
  * Tests a regex pattern against content and returns all matches.
- * 
+ *
  * @param pattern - The regex pattern to test
  * @param flags - Regex flags
  * @param content - The content to test against
  * @returns Array of matches with their positions
- * 
+ *
  * Requirements: 4.3
  */
 export interface MatchResult {
@@ -407,25 +417,25 @@ export function testRegexMatch(pattern: string, flags: string, content: string):
   if (!validation.valid) {
     return { matches: [], positions: [] };
   }
-  
+
   const matches: string[] = [];
   const positions: number[] = [];
   const seenMatches = new Set<string>(); // Track unique matches
-  
+
   try {
     // Ensure global flag for finding all matches
     const effectiveFlags = flags.includes('g') ? flags : flags + 'g';
     const regex = new RegExp(pattern, effectiveFlags);
-    
+
     let match: RegExpExecArray | null;
     const maxMatches = 1000; // Safety limit
     let count = 0;
     const caseInsensitive = flags.includes('i');
-    
+
     while ((match = regex.exec(content)) !== null && count < maxMatches) {
       const fullMatch = match[0];
       const matchKey = caseInsensitive ? fullMatch.toLowerCase() : fullMatch;
-      
+
       // Only add if not seen before (deduplicate)
       if (!seenMatches.has(matchKey)) {
         seenMatches.add(matchKey);
@@ -433,7 +443,7 @@ export function testRegexMatch(pattern: string, flags: string, content: string):
         positions.push(match.index);
       }
       count++;
-      
+
       // Prevent infinite loop for zero-length matches
       if (match[0].length === 0) {
         regex.lastIndex++;
@@ -442,6 +452,6 @@ export function testRegexMatch(pattern: string, flags: string, content: string):
   } catch {
     // Return empty results on error
   }
-  
+
   return { matches, positions };
 }

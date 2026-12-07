@@ -1,6 +1,6 @@
 /**
  * Property-Based Tests for Regex Generator Service
- * 
+ *
  * Tests the correctness properties defined in the design document
  * for the discount-code-extraction-workflow feature.
  */
@@ -26,15 +26,15 @@ describe('Property 6: Regex Generation Correctness', () => {
         fc.stringMatching(/^[\x20-\x7E]{1,50}$/),
         (target) => {
           const result = generateFromTarget(target);
-          
+
           // The literal pattern should be a valid regex
           const validation = validateRegex(result.literal);
           expect(validation.valid).toBe(true);
-          
+
           // The literal pattern should match the original target
           const regex = new RegExp(result.literal);
           expect(regex.test(target)).toBe(true);
-          
+
           return true;
         }
       ),
@@ -43,11 +43,17 @@ describe('Property 6: Regex Generation Correctness', () => {
   });
 
   it('whitespace-only targets produce a valid literal that matches the target', () => {
-    for (const target of [' ', '   ', '\t', '\n']) {
+    for (const target of [' ', '   ', '\t', '\n', '\u00A0', '\u3000', '\uFEFF']) {
       const result = generateFromTarget(target);
       expect(validateRegex(result.literal).valid).toBe(true);
       expect(new RegExp(result.literal).test(target)).toBe(true);
     }
+  });
+
+  it('empty target keeps the original empty-literal behavior', () => {
+    const result = generateFromTarget('');
+    expect(result.literal).toBe('');
+    expect(validateRegex(result.literal).valid).toBe(false);
   });
 
   it('for any alphanumeric target string, the generated pattern should match the exact target', () => {
@@ -56,11 +62,11 @@ describe('Property 6: Regex Generation Correctness', () => {
         fc.stringMatching(/^[A-Za-z0-9]{1,20}$/),
         (target) => {
           const result = generateFromTarget(target);
-          
+
           // Literal pattern should match exactly
           const regex = new RegExp(`^${result.literal}$`);
           expect(regex.test(target)).toBe(true);
-          
+
           return true;
         }
       ),
@@ -77,15 +83,15 @@ describe('Property 6: Regex Generation Correctness', () => {
         (target, prefix, suffix) => {
           const content = prefix + target + suffix;
           const result = generateFromTarget(target);
-          
+
           const regex = new RegExp(result.literal, 'g');
           const matches = content.match(regex);
-          
+
           // Should find at least one match (the target itself)
           expect(matches).not.toBeNull();
           expect(matches!.length).toBeGreaterThanOrEqual(1);
           expect(matches).toContain(target);
-          
+
           return true;
         }
       ),
@@ -101,7 +107,7 @@ describe('Property 6: Regex Generation Correctness', () => {
 describe('Property 7: Special Character Escaping', () => {
   // All regex special characters that need escaping
   const specialChars = ['.', '*', '+', '?', '^', '$', '{', '}', '[', ']', '\\', '|', '(', ')'];
-  
+
   it('for any string containing regex special characters, the escape function should produce a pattern that matches the literal string', () => {
     fc.assert(
       fc.property(
@@ -115,15 +121,15 @@ describe('Property 7: Special Character Escaping', () => {
         ).map(chars => chars.join('')),
         (input) => {
           const escaped = escapeSpecialChars(input);
-          
+
           // The escaped pattern should be valid
           const validation = validateRegex(escaped);
           expect(validation.valid).toBe(true);
-          
+
           // The escaped pattern should match the original literal string
           const regex = new RegExp(`^${escaped}$`);
           expect(regex.test(input)).toBe(true);
-          
+
           return true;
         }
       ),
@@ -134,11 +140,11 @@ describe('Property 7: Special Character Escaping', () => {
   it('escaping each special character individually should produce a pattern matching that character', () => {
     for (const char of specialChars) {
       const escaped = escapeSpecialChars(char);
-      
+
       // Should be valid regex
       const validation = validateRegex(escaped);
       expect(validation.valid).toBe(true);
-      
+
       // Should match the literal character
       const regex = new RegExp(`^${escaped}$`);
       expect(regex.test(char)).toBe(true);
@@ -151,13 +157,13 @@ describe('Property 7: Special Character Escaping', () => {
         fc.array(fc.constantFrom(...specialChars), { minLength: 2, maxLength: 10 }).map(chars => chars.join('')),
         (input) => {
           const escaped = escapeSpecialChars(input);
-          
+
           const validation = validateRegex(escaped);
           expect(validation.valid).toBe(true);
-          
+
           const regex = new RegExp(`^${escaped}$`);
           expect(regex.test(input)).toBe(true);
-          
+
           return true;
         }
       ),
@@ -175,13 +181,13 @@ describe('Property 7: Special Character Escaping', () => {
         ).map(([prefix, special, suffix]) => prefix + special + suffix),
         (input) => {
           const escaped = escapeSpecialChars(input);
-          
+
           const validation = validateRegex(escaped);
           expect(validation.valid).toBe(true);
-          
+
           const regex = new RegExp(`^${escaped}$`);
           expect(regex.test(input)).toBe(true);
-          
+
           return true;
         }
       ),
@@ -195,10 +201,10 @@ describe('Property 7: Special Character Escaping', () => {
         fc.stringMatching(/^[A-Za-z0-9]{1,50}$/),
         (safeInput) => {
           const escaped = escapeSpecialChars(safeInput);
-          
+
           // For strings without special chars, escaping should not change them
           expect(escaped).toBe(safeInput);
-          
+
           return true;
         }
       ),
@@ -279,7 +285,7 @@ describe('Property 8: Regex Validation Accuracy', () => {
 
   it('empty pattern should be rejected with clear error message', () => {
     const emptyPatterns = ['', '   ', '\t', '\n'];
-    
+
     for (const pattern of emptyPatterns) {
       const result = validateRegex(pattern);
       expect(result.valid).toBe(false);
@@ -300,10 +306,10 @@ describe('Property 8: Regex Validation Accuracy', () => {
         ),
         (pattern) => {
           const result = validateRegex(pattern);
-          
+
           // These patterns should be valid
           expect(result.valid).toBe(true);
-          
+
           return true;
         }
       ),
@@ -319,10 +325,10 @@ describe('Property 8: Regex Validation Accuracy', () => {
         (pattern, flags) => {
           const result1 = validateRegex(pattern, flags);
           const result2 = validateRegex(pattern, flags);
-          
+
           expect(result1.valid).toBe(result2.valid);
           expect(result1.error).toBe(result2.error);
-          
+
           return true;
         }
       ),
@@ -340,12 +346,12 @@ describe('Property 8: Regex Validation Accuracy', () => {
         fc.constantFrom('', 'g', 'gi', 'i', 'gm'),
         (pattern, flags) => {
           const result = validateRegex(pattern, flags);
-          
+
           if (result.valid) {
             // Should not throw when creating RegExp
             expect(() => new RegExp(pattern, flags)).not.toThrow();
           }
-          
+
           return true;
         }
       ),
@@ -356,7 +362,7 @@ describe('Property 8: Regex Validation Accuracy', () => {
   it('if validation returns valid: false for known invalid patterns, the error message should be descriptive', () => {
     for (const pattern of invalidPatterns) {
       const result = validateRegex(pattern);
-      
+
       expect(result.valid).toBe(false);
       expect(result.error).toBeDefined();
       // Error should contain meaningful information

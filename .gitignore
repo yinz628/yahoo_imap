@@ -38,3 +38,7 @@ ssh/
 # Project analysis notes (local only)
 PROJECT_ANALYSIS.md
 PROJECT_DIAGNOSIS.md
+
+# Local ops notes (contain infrastructure details, do not commit)
+docs/P1-STABILITY-HARDENING.md
+docs/P1-REVIEW-AND-REMEDIATION-PLAN.md

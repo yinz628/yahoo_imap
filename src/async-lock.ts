@@ -7,13 +7,14 @@
  */
 export class KeyedMutex {
   private readonly queues = new Map<string, Promise<void>>();
-  private readonly active = new Set<string>();
 
   /**
-   * Returns true while a task is executing for the given key.
+   * Returns true while a task is executing or queued for the given key.
+   * Based on the queue map so there is no microtask window right after
+   * acquire() is called.
    */
   isBusy(key: string): boolean {
-    return this.active.has(key);
+    return this.queues.has(key);
   }
 
   /**
@@ -33,7 +34,6 @@ export class KeyedMutex {
 
     await previous.catch(() => undefined);
 
-    this.active.add(key);
     let released = false;
 
     return () => {
@@ -41,7 +41,6 @@ export class KeyedMutex {
         return;
       }
       released = true;
-      this.active.delete(key);
       release();
       if (this.queues.get(key) === tail) {
         this.queues.delete(key);
