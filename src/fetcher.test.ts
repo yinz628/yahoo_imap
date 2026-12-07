@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import * as fc from 'fast-check';
-import { filterEmails, EmailFetcher } from './fetcher.js';
+import { filterEmails, normalizeQuotes, EmailFetcher } from './fetcher.js';
 import type { RawEmail, FetchFilter } from './types.js';
 
 // Generate valid dates within a reasonable range
@@ -211,9 +211,11 @@ describe('EmailFetcher', () => {
 
               const filtered = filterEmails(emails, filter);
 
-              // All filtered emails should have subject containing the filter (case-insensitive)
+              // All filtered emails should have subject containing the filter (case-insensitive).
+              // filterEmails compares quote-normalized text, so the assertion must normalize too.
+              const normalizedFilter = normalizeQuotes(subjectFilter).toLowerCase();
               for (const email of filtered) {
-                expect(email.subject.toLowerCase()).toContain(subjectFilter.toLowerCase());
+                expect(normalizeQuotes(email.subject).toLowerCase()).toContain(normalizedFilter);
               }
             }
           ),
@@ -286,9 +288,11 @@ describe('EmailFetcher', () => {
 
               const filtered = filterEmails(emails, filter);
 
-              // All filtered emails should have subject containing the filter (case-insensitive)
+              // All filtered emails should have subject containing the filter (case-insensitive).
+              // filterEmails compares quote-normalized text, so the assertion must normalize too.
+              const normalizedFilter = normalizeQuotes(subjectFilter).toLowerCase();
               for (const email of filtered) {
-                expect(email.subject.toLowerCase()).toContain(subjectFilter.toLowerCase());
+                expect(normalizeQuotes(email.subject).toLowerCase()).toContain(normalizedFilter);
               }
               
               return true;

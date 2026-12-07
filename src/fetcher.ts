@@ -6,7 +6,7 @@ import type { ImapFlow, FetchMessageObject, SearchObject } from 'imapflow';
  * Normalize special quote characters to standard ASCII equivalents.
  * This helps with IMAP search compatibility across different email servers.
  */
-function normalizeQuotes(text: string): string {
+export function normalizeQuotes(text: string): string {
   return text
     .replace(/[\u2018\u2019\u0060\u00B4]/g, "'")  // Various single quotes → '
     .replace(/[\u201C\u201D]/g, '"')               // Curly double quotes → "
