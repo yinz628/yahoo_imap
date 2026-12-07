@@ -42,6 +42,14 @@ describe('Property 6: Regex Generation Correctness', () => {
     );
   });
 
+  it('whitespace-only targets produce a valid literal that matches the target', () => {
+    for (const target of [' ', '   ', '\t', '\n']) {
+      const result = generateFromTarget(target);
+      expect(validateRegex(result.literal).valid).toBe(true);
+      expect(new RegExp(result.literal).test(target)).toBe(true);
+    }
+  });
+
   it('for any alphanumeric target string, the generated pattern should match the exact target', () => {
     fc.assert(
       fc.property(

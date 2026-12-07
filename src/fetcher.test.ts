@@ -1,6 +1,6 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import * as fc from 'fast-check';
-import { filterEmails, normalizeQuotes, EmailFetcher } from './fetcher.js';
+import { filterEmails, normalizeQuotes, EmailFetcher, EmailDeleter } from './fetcher.js';
 import type { RawEmail, FetchFilter } from './types.js';
 
 // Generate valid dates within a reasonable range
@@ -443,5 +443,51 @@ describe('EmailFetcher', () => {
     it('defaults to INBOX when no folder specified', () => {
       expect(fetcher.getFolder({})).toBe('INBOX');
     });
+  });
+});
+
+describe('EmailDeleter', () => {
+  it('searches all subject quote variants and unions the UIDs', async () => {
+    const search = vi
+      .fn()
+      .mockResolvedValueOnce([1, 2])
+      .mockResolvedValueOnce([2, 3]);
+    const connection = {
+      mailboxOpen: vi.fn().mockResolvedValue(undefined),
+      mailboxClose: vi.fn().mockResolvedValue(undefined),
+      search,
+    };
+
+    const deleter = new EmailDeleter();
+    const uids = await deleter.getMatchingUIDs(connection as any, { subject: "'" });
+
+    expect(new Set(uids)).toEqual(new Set([1, 2, 3]));
+
+    const searchedSubjects = search.mock.calls.map(call => call[0].subject);
+    expect(searchedSubjects).toContain("'");
+    expect(searchedSubjects).toContain('\u2019');
+    expect(connection.mailboxClose).toHaveBeenCalled();
+  });
+
+  it('reuses supplied UIDs instead of searching again', async () => {
+    const connection = {
+      mailboxOpen: vi.fn().mockResolvedValue(undefined),
+      mailboxClose: vi.fn().mockResolvedValue(undefined),
+      search: vi.fn(),
+      list: vi.fn().mockResolvedValue([{ path: 'Trash' }]),
+      messageMove: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const deleter = new EmailDeleter();
+    const result = await deleter.deleteEmails(
+      connection as any,
+      { folder: 'INBOX' },
+      undefined,
+      { uids: [5, 6] }
+    );
+
+    expect(connection.search).not.toHaveBeenCalled();
+    expect(connection.messageMove).toHaveBeenCalledWith('5,6', 'Trash', { uid: true });
+    expect(result).toEqual({ deleted: 2, errors: 0 });
   });
 });

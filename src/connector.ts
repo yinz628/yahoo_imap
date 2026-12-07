@@ -192,7 +192,10 @@ export class IMAPConnector {
         if (result.success) {
           this.connectionHealthy = true;
           this.lastActivity = Date.now();
-          this.startKeepAlive(); // Start keep-alive after successful connection
+          // Keep-alive is owned by the server-side session watchdog, which
+          // sends NOOP under the per-session lock. Do not start a second
+          // timer here: two independent NOOP sources caused mailbox close
+          // timeouts during long fetches.
           return result;
         }
         lastError = new Error(result.error || 'Unknown error');
@@ -221,10 +224,14 @@ export class IMAPConnector {
           };
         }
         
-        // Wait before retry
+        // Wait before retry. Backoff and caps come from the provider profile;
+        // rate limiting keeps its dedicated (longer) delay.
         if (attempt < this.options.maxRetries) {
-          console.log(`[IMAPConnector] ${strategy.userMessage} (尝试 ${attempt}/${strategy.maxAttempts})`);
-          await this.delay(strategy.delay);
+          const delayMs = errorType === ErrorType.RATE_LIMIT
+            ? strategy.delay
+            : this.calculateRetryDelay(attempt);
+          console.log(`[IMAPConnector] ${strategy.userMessage} (尝试 ${attempt}/${strategy.maxAttempts}, ${delayMs}ms 后重试)`);
+          await this.delay(delayMs);
         }
       }
     }
@@ -277,13 +284,24 @@ export class IMAPConnector {
     });
 
     try {
-      // Attempt to connect with timeout
+      // Attempt to connect with timeout. The timer must always be cleared,
+      // otherwise every retry leaves a stray timer behind.
       const connectPromise = this.client.connect();
+      let timeoutId: NodeJS.Timeout | undefined;
       const timeoutPromise = new Promise<never>((_, reject) => {
-        setTimeout(() => reject(new Error('Connection timeout')), this.options.connectionTimeout);
+        timeoutId = setTimeout(
+          () => reject(new Error('Connection timeout')),
+          this.options.connectionTimeout
+        );
       });
 
-      await Promise.race([connectPromise, timeoutPromise]);
+      try {
+        await Promise.race([connectPromise, timeoutPromise]);
+      } finally {
+        if (timeoutId) {
+          clearTimeout(timeoutId);
+        }
+      }
 
       console.log(`[IMAPConnector] Connected successfully on attempt ${attempt}`);
       return {
@@ -359,7 +377,6 @@ export class IMAPConnector {
 
     try {
       const result = await this.connect(this.config);
-      // Keep-Alive will be started by connect() if successful
       return result.success;
     } finally {
       this.reconnecting = false;
@@ -386,8 +403,12 @@ export class IMAPConnector {
   }
 
   /**
-   * Start keep-alive mechanism
-   * Sends NOOP command periodically to keep connection alive
+   * Start keep-alive mechanism.
+   * Sends NOOP command periodically to keep connection alive.
+   *
+   * NOTE: connect() deliberately does NOT call this. The web server owns a
+   * single watchdog that sends NOOP under the per-session lock; running this
+   * timer as well would reintroduce the double-NOOP race.
    */
   startKeepAlive(): void {
     this.stopKeepAlive(); // Clear any existing timer

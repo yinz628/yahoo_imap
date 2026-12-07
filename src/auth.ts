@@ -3,6 +3,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { promises as fs } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
+import { writeJsonAtomic } from './atomic-json.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -50,14 +51,6 @@ export class AuthError extends Error {
 
 
 // Helper functions for file operations
-async function ensureDataDir(): Promise<void> {
-  try {
-    await fs.mkdir(DATA_DIR, { recursive: true });
-  } catch (error) {
-    // Directory already exists
-  }
-}
-
 async function readUsersFile(): Promise<UsersData> {
   try {
     const data = await fs.readFile(USERS_FILE, 'utf-8');
@@ -78,8 +71,7 @@ async function readUsersFile(): Promise<UsersData> {
 }
 
 async function writeUsersFile(data: UsersData): Promise<void> {
-  await ensureDataDir();
-  await fs.writeFile(USERS_FILE, JSON.stringify(data, null, 2), 'utf-8');
+  await writeJsonAtomic(USERS_FILE, data);
 }
 
 // Password hashing functions

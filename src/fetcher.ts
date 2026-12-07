@@ -17,7 +17,7 @@ export function normalizeQuotes(text: string): string {
  * Generate multiple subject search variants to handle different quote encodings.
  * Some email servers store special quotes, others store regular quotes.
  */
-function getSubjectVariants(subject: string): string[] {
+export function getSubjectVariants(subject: string): string[] {
   const variants = new Set<string>();
   
   // Original
@@ -510,8 +510,18 @@ export class EmailDeleter {
       if (filter.sender) {
         criteria.from = filter.sender;
       }
+
+      // Subject search must use the same quote variants as EmailFetcher:
+      // servers differ in whether they store ASCII or typographic quotes.
       if (filter.subject) {
-        criteria.subject = filter.subject;
+        const uidSet = new Set<number>();
+        for (const variant of getSubjectVariants(filter.subject)) {
+          const uids = await connection.search({ ...criteria, subject: variant }, { uid: true });
+          if (uids) {
+            uids.forEach(uid => uidSet.add(uid));
+          }
+        }
+        return [...uidSet];
       }
 
       const uids = await connection.search(criteria, { uid: true });
@@ -537,12 +547,13 @@ export class EmailDeleter {
   async deleteEmails(
     connection: ImapFlow, 
     filter: FetchFilter,
-    onProgress?: (deleted: number, total: number) => void
+    onProgress?: (deleted: number, total: number) => void,
+    options?: { uids?: number[] }
   ): Promise<{ deleted: number; errors: number }> {
     const folder = filter.folder || 'INBOX';
     
-    // First get matching UIDs
-    const uids = await this.getMatchingUIDs(connection, filter);
+    // Reuse UIDs from the caller when available; otherwise search once.
+    const uids = options?.uids ?? await this.getMatchingUIDs(connection, filter);
     
     if (uids.length === 0) {
       return { deleted: 0, errors: 0 };

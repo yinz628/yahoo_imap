@@ -3,7 +3,11 @@ import cors from 'cors';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import { createWriteStream, existsSync, mkdirSync } from 'fs';
-import { IMAPConnector, YAHOO_IMAP_DEFAULTS, GMAIL_IMAP_DEFAULTS, getIMAPSettings, detectEmailProvider, type EmailProvider } from './connector.js';
+import { IMAPConnector, YAHOO_IMAP_DEFAULTS, GMAIL_IMAP_DEFAULTS, getIMAPSettings, detectEmailProvider, getProviderConnectionOptions, type EmailProvider } from './connector.js';
+import { KeyedMutex } from './async-lock.js';
+import { v4 as uuidv4 } from 'uuid';
+import { sendStreamError, createAbortGuard } from './http-stream.js';
+import { compactExtractionResult, type CompactExtractionResult } from './extraction-stream.js';
 import { EmailFetcher, EmailDeleter } from './fetcher.js';
 import { EmailParser } from './parser.js';
 import { RegexExtractor } from './extractor.js';
@@ -27,7 +31,7 @@ import {
 } from './storage.js';
 import { generateFromTarget, validateRegex, testRegexMatch } from './regex-generator.js';
 import { resolveBrowserViewSearchableText } from './browser-view-resolver.js';
-import type { IMAPConfig, FetchFilter, ExtractionPattern, ExtractionResult } from './types.js';
+import type { IMAPConfig, FetchFilter, ExtractionPattern } from './types.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -105,9 +109,12 @@ interface ConnectionSession {
   provider: EmailProvider;
   createdAt: number;
   lastActivity: number;
+  healthFailureLogged: boolean;
 }
 
 const connections = new Map<string, ConnectionSession>();
+// One mutex per session id: every IMAP operation on a connection runs serially.
+const sessionLocks = new KeyedMutex();
 
 // Connection health check interval (every 2 minutes)
 const HEALTH_CHECK_INTERVAL = 120000;
@@ -116,70 +123,170 @@ const CONNECTION_IDLE_TIMEOUT = 1800000;
 // Batch size for extraction (check connection health every N emails)
 const EXTRACTION_BATCH_SIZE = 100;
 
-// Periodic health check for all connections
-setInterval(async () => {
-  const now = Date.now();
-  for (const [sessionId, session] of connections.entries()) {
-    // Check if connection is idle for too long
-    if (now - session.lastActivity > CONNECTION_IDLE_TIMEOUT) {
-      console.log(`[Server] Session ${sessionId} idle for too long, disconnecting...`);
-      try {
-        await session.connector.disconnect();
-      } catch {
-        // Ignore disconnect errors
-      }
-      connections.delete(sessionId);
-      continue;
-    }
+/**
+ * Reconnect a session. Caller MUST hold the session lock.
+ */
+async function reconnectSessionLocked(sessionId: string, session: ConnectionSession): Promise<boolean> {
+  const imapSettings = getIMAPSettings(session.provider);
 
-    // Check connection health
-    try {
-      const healthy = await session.connector.checkHealth();
-      if (!healthy) {
-        console.log(`[Server] Session ${sessionId} unhealthy, will reconnect on next request`);
-      }
-    } catch {
-      console.log(`[Server] Session ${sessionId} health check failed`);
-    }
+  try {
+    await session.connector.disconnect();
+  } catch {
+    // Ignore disconnect errors
   }
-}, HEALTH_CHECK_INTERVAL);
+
+  const result = await session.connector.connect({
+    email: session.email,
+    password: session.password,
+    host: imapSettings.host,
+    port: imapSettings.port,
+    tls: imapSettings.tls,
+  });
+
+  if (result.success && result.connection) {
+    session.connection = result.connection;
+    session.lastActivity = Date.now();
+    session.healthFailureLogged = false;
+    console.log(`[Server] Session ${sessionId} reconnected successfully`);
+    return true;
+  }
+
+  console.log(`[Server] Session ${sessionId} reconnection failed: ${result.error}`);
+  connections.delete(sessionId);
+  return false;
+}
 
 /**
- * Helper to ensure connection is healthy before operations
+ * Ensure the session is connected. Caller MUST hold the session lock.
  */
-async function ensureSessionConnected(sessionId: string): Promise<ConnectionSession | null> {
+async function ensureSessionConnectedLocked(sessionId: string, session: ConnectionSession): Promise<boolean> {
+  session.lastActivity = Date.now();
+
+  if (session.connector.isConnected()) {
+    return true;
+  }
+
+  console.log(`[Server] Session ${sessionId} disconnected, attempting reconnect...`);
+  return reconnectSessionLocked(sessionId, session);
+}
+
+/**
+ * Acquire the per-session lock for the lifetime of an HTTP response.
+ * Used by request-scoped endpoints: the lock is released on finish/close.
+ */
+async function acquireSession(sessionId: string, res: Response): Promise<ConnectionSession | null> {
+  const release = await sessionLocks.acquire(sessionId);
+  let released = false;
+  const done = () => {
+    if (!released) {
+      released = true;
+      release();
+    }
+  };
+  res.once('finish', done);
+  res.once('close', done);
+
   const session = connections.get(sessionId);
   if (!session) {
+    done();
     return null;
   }
 
-  // Update activity timestamp
-  session.lastActivity = Date.now();
-
-  // Check if connection is healthy
-  if (!session.connector.isConnected()) {
-    console.log(`[Server] Session ${sessionId} disconnected, attempting reconnect...`);
-    const imapSettings = getIMAPSettings(session.provider);
-    const result = await session.connector.connect({
-      email: session.email,
-      password: session.password,
-      host: imapSettings.host,
-      port: imapSettings.port,
-      tls: imapSettings.tls,
-    });
-
-    if (result.success && result.connection) {
-      session.connection = result.connection;
-      console.log(`[Server] Session ${sessionId} reconnected successfully`);
-    } else {
-      console.log(`[Server] Session ${sessionId} reconnection failed: ${result.error}`);
-      connections.delete(sessionId);
-      return null;
-    }
+  if (!(await ensureSessionConnectedLocked(sessionId, session))) {
+    done();
+    return null;
   }
 
   return session;
 }
+
+type SessionLockResult<T> = { ok: true; value: T } | { ok: false };
+
+/**
+ * Run one IMAP operation under the per-session lock. Used by /api/extract,
+ * which releases the lock between batches so other requests can interleave.
+ */
+async function withSessionLock<T>(
+  sessionId: string,
+  fn: (session: ConnectionSession) => Promise<T>
+): Promise<SessionLockResult<T>> {
+  return sessionLocks.runExclusive(sessionId, async () => {
+    const session = connections.get(sessionId);
+    if (!session) {
+      return { ok: false as const };
+    }
+
+    if (!(await ensureSessionConnectedLocked(sessionId, session))) {
+      return { ok: false as const };
+    }
+
+    try {
+      return { ok: true as const, value: await fn(session) };
+    } finally {
+      session.lastActivity = Date.now();
+    }
+  });
+}
+
+/**
+ * Force a reconnect under the session lock (used after a failed fetch).
+ */
+async function forceReconnectSession(sessionId: string): Promise<boolean> {
+  return sessionLocks.runExclusive(sessionId, async () => {
+    const session = connections.get(sessionId);
+    if (!session) {
+      return false;
+    }
+    return reconnectSessionLocked(sessionId, session);
+  });
+}
+
+/**
+ * Single keep-alive watchdog. NOOPs only when the session is idle AND the
+ * lock is free, so it can never interleave with fetch/search/delete.
+ */
+const healthCheckTimer = setInterval(async () => {
+  const now = Date.now();
+
+  for (const [sessionId, session] of connections.entries()) {
+    if (now - session.lastActivity > CONNECTION_IDLE_TIMEOUT) {
+      console.log(`[Server] Session ${sessionId} idle for too long, disconnecting...`);
+      await sessionLocks.runExclusive(sessionId, async () => {
+        try {
+          await session.connector.disconnect();
+        } catch {
+          // Ignore disconnect errors
+        }
+        connections.delete(sessionId);
+      });
+      continue;
+    }
+
+    // Never queue a NOOP behind a long operation; the operation itself keeps
+    // the connection alive.
+    if (sessionLocks.isBusy(sessionId)) {
+      continue;
+    }
+
+    const keepAliveInterval = getProviderConnectionOptions(session.provider).idleTimeout;
+    if (now - session.lastActivity < keepAliveInterval) {
+      continue;
+    }
+
+    const healthy = await sessionLocks.runExclusive(sessionId, async () => {
+      try {
+        return await session.connector.checkHealth();
+      } catch {
+        return false;
+      }
+    });
+
+    if (!healthy && !session.healthFailureLogged) {
+      session.healthFailureLogged = true;
+      console.log(`[Server] Session ${sessionId} unhealthy, will reconnect on next request`);
+    }
+  }
+}, HEALTH_CHECK_INTERVAL);
 
 // ============================================
 // Authentication Middleware
@@ -598,7 +705,7 @@ app.post('/api/connect', async (req, res) => {
   try {
     const result = await connector.connect(config);
     if (result.success && result.connection) {
-      const sessionId = Date.now().toString();
+      const sessionId = uuidv4();
       const now = Date.now();
       connections.set(sessionId, {
         connector,
@@ -608,6 +715,7 @@ app.post('/api/connect', async (req, res) => {
         provider,
         createdAt: now,
         lastActivity: now,
+        healthFailureLogged: false,
       });
       
       const folders = await connector.listFolders();
@@ -624,19 +732,23 @@ app.post('/api/connect', async (req, res) => {
 // Disconnect endpoint
 app.post('/api/disconnect', async (req, res) => {
   const { sessionId } = req.body;
-  const session = connections.get(sessionId);
-  
-  if (session) {
-    await session.connector.disconnect();
-    connections.delete(sessionId);
-  }
+
+  // Wait for any in-flight operation on this session before tearing down.
+  await sessionLocks.runExclusive(sessionId, async () => {
+    const session = connections.get(sessionId);
+    if (session) {
+      await session.connector.disconnect();
+      connections.delete(sessionId);
+    }
+  });
+
   res.json({ success: true });
 });
 
 // Count emails endpoint with timeout and auto-reconnect
 app.post('/api/count', async (req, res) => {
   const { sessionId, filter } = req.body;
-  const session = await ensureSessionConnected(sessionId);
+  const session = await acquireSession(sessionId, res);
   
   if (!session) {
     return res.status(400).json({ error: 'Not connected' });
@@ -655,13 +767,23 @@ app.post('/api/count', async (req, res) => {
 
   try {
     const countPromise = fetcher.count(session.connection, fetchFilter);
-    const timeoutPromise = new Promise((_, reject) => 
-      setTimeout(() => reject(new Error('Count operation timed out after 30 seconds')), 30000)
-    );
-    
-    const count = await Promise.race([countPromise, timeoutPromise]);
-    console.log(`[Count] Found ${count} emails`);
-    res.json({ count });
+    let timeoutId: NodeJS.Timeout | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutId = setTimeout(
+        () => reject(new Error('Count operation timed out after 30 seconds')),
+        30000
+      );
+    });
+
+    try {
+      const count = await Promise.race([countPromise, timeoutPromise]);
+      console.log(`[Count] Found ${count} emails`);
+      res.json({ count });
+    } finally {
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+      }
+    }
   } catch (error) {
     console.error('[Count] Error:', error);
     res.status(500).json({ error: error instanceof Error ? error.message : 'Unknown error' });
@@ -671,7 +793,7 @@ app.post('/api/count', async (req, res) => {
 // Preview first email endpoint
 app.post('/api/preview', async (req, res) => {
   const { sessionId, filter, useBrowserViewContent = false, stripHtml = false } = req.body;
-  const session = await ensureSessionConnected(sessionId);
+  const session = await acquireSession(sessionId, res);
 
   if (!session) {
     return res.status(400).json({ error: 'Not connected' });
@@ -736,12 +858,12 @@ app.post('/api/preview', async (req, res) => {
 // Extract endpoint - batch processing with auto-reconnect and resume capability
 app.post('/api/extract', async (req, res) => {
   const { sessionId, filter, pattern, stripHtml, useBrowserViewContent = false, delayMs = 100, skipCount = 0 } = req.body;
-  let session = await ensureSessionConnected(sessionId);
-  
-  if (!session) {
+
+  if (!connections.has(sessionId)) {
     return res.status(400).json({ error: 'Not connected' });
   }
 
+  const isAborted = createAbortGuard(req, res);
   const fetcher = new EmailFetcher();
   const parser = new EmailParser();
   const extractor = new RegexExtractor();
@@ -766,61 +888,63 @@ app.post('/api/extract', async (req, res) => {
     `[Extract] Delay: ${delayMs}ms, StripHtml: ${stripHtml}, BrowserView: ${useBrowserViewContent}, Skip: ${skipCount}`
   );
 
-  // Helper function to reconnect with exponential backoff
+  // Reconnect with exponential backoff. The actual disconnect/connect runs
+  // under the session lock; the wait happens outside it.
   const reconnect = async (attempt: number): Promise<boolean> => {
     console.log(`[Extract] Attempting to reconnect (attempt ${attempt})...`);
-    const imapSettings = getIMAPSettings(session!.provider);
-    
-    // First try to disconnect cleanly
-    try {
-      await session!.connector.disconnect();
-    } catch {
-      // Ignore disconnect errors
-    }
-    
-    // Calculate delay using exponential backoff: min(baseDelay * 2^(attempt-1), maxDelay)
+
     const baseDelay = 2000;
     const maxDelay = 30000;
     const delay = Math.min(baseDelay * Math.pow(2, attempt - 1), maxDelay);
-    
+
     console.log(`[Extract] Waiting ${delay}ms before reconnect...`);
     await new Promise(resolve => setTimeout(resolve, delay));
-    
-    const result = await session!.connector.connect({
-      email: session!.email,
-      password: session!.password,
-      host: imapSettings.host,
-      port: imapSettings.port,
-      tls: imapSettings.tls,
-    });
 
-    if (result.success && result.connection) {
-      session!.connection = result.connection;
-      session!.lastActivity = Date.now();
-      console.log(`[Extract] Reconnected successfully`);
-      return true;
-    } else {
-      console.log(`[Extract] Reconnection failed: ${result.error}`);
+    if (isAborted()) {
       return false;
     }
+
+    const ok = await forceReconnectSession(sessionId);
+    if (ok) {
+      console.log('[Extract] Reconnected successfully');
+    } else {
+      console.log('[Extract] Reconnection failed');
+    }
+    return ok;
   };
 
   try {
     // Step 1: Get all matching UIDs first
     console.log('[Extract] Getting matching UIDs...');
-    session.lastActivity = Date.now();
-    
+
     let allUIDs: number[];
     try {
-      allUIDs = await fetcher.getMatchingUIDs(session.connection, fetchFilter);
+      const locked = await withSessionLock(sessionId, session =>
+        fetcher.getMatchingUIDs(session.connection, fetchFilter)
+      );
+      if (!locked.ok) {
+        throw new Error('Not connected');
+      }
+      allUIDs = locked.value;
     } catch (error) {
       // Try reconnect and retry
       console.log('[Extract] Failed to get UIDs, attempting reconnect...');
       if (await reconnect(1)) {
-        allUIDs = await fetcher.getMatchingUIDs(session.connection, fetchFilter);
+        const retry = await withSessionLock(sessionId, session =>
+          fetcher.getMatchingUIDs(session.connection, fetchFilter)
+        );
+        if (!retry.ok) {
+          throw new Error('Failed to get email list: connection lost');
+        }
+        allUIDs = retry.value;
       } else {
         throw new Error('Failed to get email list: connection lost');
       }
+    }
+
+    if (isAborted()) {
+      console.log('[Extract] Client disconnected before processing started');
+      return;
     }
     
     const originalTotal = allUIDs.length;
@@ -833,7 +957,7 @@ app.post('/api/extract', async (req, res) => {
     }
     
     const totalCount = allUIDs.length;
-    const results: ExtractionResult[] = [];
+    const results: CompactExtractionResult[] = [];
     let processed = 0;
     let errors = 0;
     let totalMatches = 0;
@@ -841,6 +965,11 @@ app.post('/api/extract', async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('Transfer-Encoding', 'chunked');
     res.write(JSON.stringify({ type: 'init', total: totalCount, originalTotal, skipped: skipCount }) + '\n');
+
+    if (isAborted()) {
+      console.log('[Extract] Client disconnected after init');
+      return;
+    }
 
     if (totalCount === 0) {
       console.log('[Extract] No emails to process');
@@ -857,6 +986,11 @@ app.post('/api/extract', async (req, res) => {
     let reconnectAttempts = 0;
     
     for (let i = 0; i < allUIDs.length; i += batchSize) {
+      if (isAborted()) {
+        console.log('[Extract] Client disconnected, stopping before next batch');
+        return;
+      }
+
       const batchUIDs = allUIDs.slice(i, i + batchSize);
       const batchStart = i;
       const batchEnd = Math.min(i + batchSize, allUIDs.length);
@@ -866,11 +1000,22 @@ app.post('/api/extract', async (req, res) => {
       let batchEmails: any[] = [];
       let fetchSuccess = false;
       
-      // Try to fetch batch with retry
+      // Try to fetch batch with retry. Each fetch holds the session lock, so
+      // NOOP/watchdog and other requests can never interleave with it.
       for (let attempt = 0; attempt < 3 && !fetchSuccess; attempt++) {
+        if (isAborted()) {
+          console.log('[Extract] Client disconnected, stopping batch fetch');
+          return;
+        }
+
         try {
-          session.lastActivity = Date.now();
-          batchEmails = await fetcher.fetchByUIDs(session.connection, fetchFilter.folder || 'INBOX', batchUIDs);
+          const locked = await withSessionLock(sessionId, session =>
+            fetcher.fetchByUIDs(session.connection, fetchFilter.folder || 'INBOX', batchUIDs)
+          );
+          if (!locked.ok) {
+            throw new Error('Session not connected');
+          }
+          batchEmails = locked.value;
           fetchSuccess = true;
           reconnectAttempts = 0; // Reset on success
         } catch (error) {
@@ -894,6 +1039,9 @@ app.post('/api/extract', async (req, res) => {
       if (!fetchSuccess) {
         // Mark all UIDs in this batch as errors
         for (const uid of batchUIDs) {
+          if (isAborted()) {
+            return;
+          }
           errors++;
           processed++;
           res.write(JSON.stringify({ 
@@ -908,6 +1056,11 @@ app.post('/api/extract', async (req, res) => {
       
       // Process each email in the batch
       for (const rawEmail of batchEmails) {
+        if (isAborted()) {
+          console.log('[Extract] Client disconnected, stopping before next email');
+          return;
+        }
+
         try {
           const parsed = await parser.parse(Buffer.from(rawEmail.body), rawEmail.uid);
           const searchableText = await resolveBrowserViewSearchableText(
@@ -917,13 +1070,17 @@ app.post('/api/extract', async (req, res) => {
             useBrowserViewContent
           );
           const result = extractor.extract({ ...parsed, searchableText }, extractionPattern, stripHtml);
-          results.push(result);
+          results.push(compactExtractionResult(result));
           
           const matchCount = result.matches.length;
           totalMatches += matchCount;
           
           processed++;
           
+          if (isAborted()) {
+            return;
+          }
+
           res.write(JSON.stringify({ 
             type: 'progress', 
             processed, 
@@ -942,6 +1099,9 @@ app.post('/api/extract', async (req, res) => {
           errors++;
           processed++;
           console.error(`[Extract] Error processing email:`, error);
+          if (isAborted()) {
+            return;
+          }
           res.write(JSON.stringify({ 
             type: 'progress', 
             processed, 
@@ -962,13 +1122,19 @@ app.post('/api/extract', async (req, res) => {
       }
     }
 
+    if (isAborted()) {
+      console.log('[Extract] Client disconnected, skipping complete payload');
+      return;
+    }
+
     console.log(`[Extract] Complete: ${processed} emails, ${totalMatches} matches, ${errors} errors`);
     res.write(JSON.stringify({ type: 'complete', results, processed, errors, totalMatches }) + '\n');
     res.end();
   } catch (error) {
     console.error('[Extract] Endpoint error:', error);
-    res.write(JSON.stringify({ type: 'error', error: error instanceof Error ? error.message : 'Unknown error' }) + '\n');
-    res.end();
+    if (!isAborted()) {
+      sendStreamError(res, error);
+    }
   }
 });
 
@@ -1161,7 +1327,7 @@ app.post('/api/regex/test', async (req, res) => {
 // Validate regex against multiple emails endpoint
 app.post('/api/regex/validate', async (req, res) => {
   const { sessionId, filter, pattern, stripHtml, useBrowserViewContent = false, count = 3 } = req.body;
-  const session = await ensureSessionConnected(sessionId);
+  const session = await acquireSession(sessionId, res);
   
   if (!session) {
     return res.status(400).json({ error: 'Not connected' });
@@ -1251,7 +1417,7 @@ app.post('/api/regex/validate', async (req, res) => {
 // Delete emails matching filter with streaming progress
 app.post('/api/delete', async (req, res) => {
   const { sessionId, filter } = req.body;
-  const session = await ensureSessionConnected(sessionId);
+  const session = await acquireSession(sessionId, res);
   
   if (!session) {
     return res.status(400).json({ error: 'Not connected' });
@@ -1286,12 +1452,18 @@ app.post('/api/delete', async (req, res) => {
       const initMsg = { type: 'init', total: uids.length };
       res.write(JSON.stringify(initMsg) + '\n');
       
-      // Delete emails with progress callback
-      const result = await deleter.deleteEmails(session.connection, fetchFilter, (deleted, total) => {
-        const percent = Math.round((deleted / total) * 100);
-        const progress = { type: 'progress', deleted, total, percent };
-        res.write(JSON.stringify(progress) + '\n');
-      });
+      // Delete emails with progress callback. Reuse the UIDs we already
+      // fetched instead of running the IMAP search a second time.
+      const result = await deleter.deleteEmails(
+        session.connection,
+        fetchFilter,
+        (deleted, total) => {
+          const percent = Math.round((deleted / total) * 100);
+          const progress = { type: 'progress', deleted, total, percent };
+          res.write(JSON.stringify(progress) + '\n');
+        },
+        { uids }
+      );
       
       console.log(`[Delete] Deleted ${result.deleted} emails, ${result.errors} errors`);
       
@@ -1305,7 +1477,7 @@ app.post('/api/delete', async (req, res) => {
       res.end();
     } else {
       // For small deletions, use regular response
-      const result = await deleter.deleteEmails(session.connection, fetchFilter);
+      const result = await deleter.deleteEmails(session.connection, fetchFilter, undefined, { uids });
       console.log(`[Delete] Deleted ${result.deleted} emails, ${result.errors} errors`);
       
       res.json({
@@ -1316,14 +1488,14 @@ app.post('/api/delete', async (req, res) => {
     }
   } catch (error) {
     console.error('[Delete] Error:', error);
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Unknown error' });
+    sendStreamError(res, error);
   }
 });
 
 // Empty trash folder with streaming progress and auto-reconnect
 app.post('/api/empty-trash', async (req, res) => {
   const { sessionId } = req.body;
-  let session = await ensureSessionConnected(sessionId);
+  const session = await acquireSession(sessionId, res);
   
   if (!session) {
     return res.status(400).json({ error: 'Not connected' });
@@ -1380,8 +1552,10 @@ app.post('/api/empty-trash', async (req, res) => {
         // Wait before reconnecting
         await new Promise(resolve => setTimeout(resolve, 2000));
         
-        session = await ensureSessionConnected(sessionId);
-        if (!session) {
+        // We already hold the request-level session lock here, so reconnect
+        // directly instead of going through the lock again.
+        const connected = await reconnectSessionLocked(sessionId, session);
+        if (!connected) {
           return false;
         }
         
@@ -1531,7 +1705,7 @@ app.post('/api/empty-trash', async (req, res) => {
 // Get trash count
 app.post('/api/trash-count', async (req, res) => {
   const { sessionId } = req.body;
-  const session = await ensureSessionConnected(sessionId);
+  const session = await acquireSession(sessionId, res);
   
   if (!session) {
     return res.status(400).json({ error: 'Not connected' });
@@ -1576,7 +1750,7 @@ interface EmailMetadata {
  */
 app.post('/api/emails/list', async (req, res) => {
   const { sessionId, folder = 'INBOX', page = 1, pageSize = 20, sortOrder = 'desc' } = req.body;
-  const session = await ensureSessionConnected(sessionId);
+  const session = await acquireSession(sessionId, res);
   
   if (!session) {
     return res.status(400).json({ error: 'Not connected' });
@@ -1710,7 +1884,7 @@ app.post('/api/emails/list', async (req, res) => {
  */
 app.post('/api/emails/search', async (req, res) => {
   const { sessionId, folder = 'INBOX', subjectPattern, page = 1, pageSize = 20, sortOrder = 'desc' } = req.body;
-  const session = await ensureSessionConnected(sessionId);
+  const session = await acquireSession(sessionId, res);
   
   if (!session) {
     return res.status(400).json({ error: 'Not connected' });
@@ -1844,7 +2018,7 @@ app.post('/api/emails/search', async (req, res) => {
  */
 app.post('/api/emails/conversations', async (req, res) => {
   const { sessionId, folder = 'INBOX', page = 1, pageSize = 20, sortOrder = 'desc', subjectPattern } = req.body;
-  const session = await ensureSessionConnected(sessionId);
+  const session = await acquireSession(sessionId, res);
   
   if (!session) {
     return res.status(400).json({ error: 'Not connected' });
@@ -2070,7 +2244,7 @@ app.post('/api/emails/conversations', async (req, res) => {
  */
 app.post('/api/emails/batch-delete', async (req, res) => {
   const { sessionId, folder = 'INBOX', uids } = req.body;
-  const session = await ensureSessionConnected(sessionId);
+  const session = await acquireSession(sessionId, res);
   
   if (!session) {
     return res.status(400).json({ error: 'Not connected' });
@@ -2191,7 +2365,7 @@ app.post('/api/emails/batch-delete', async (req, res) => {
  */
 app.post('/api/folders', async (req, res) => {
   const { sessionId } = req.body;
-  const session = await ensureSessionConnected(sessionId);
+  const session = await acquireSession(sessionId, res);
   
   if (!session) {
     return res.status(400).json({ error: 'Not connected' });
@@ -2232,7 +2406,7 @@ app.post('/api/folders', async (req, res) => {
  */
 app.post('/api/folders/create', async (req, res) => {
   const { sessionId, folderName } = req.body;
-  const session = await ensureSessionConnected(sessionId);
+  const session = await acquireSession(sessionId, res);
   
   if (!session) {
     return res.status(400).json({ error: 'Not connected' });
@@ -2277,7 +2451,7 @@ app.post('/api/folders/create', async (req, res) => {
  */
 app.post('/api/folders/delete', async (req, res) => {
   const { sessionId, folderName } = req.body;
-  const session = await ensureSessionConnected(sessionId);
+  const session = await acquireSession(sessionId, res);
   
   if (!session) {
     return res.status(400).json({ error: 'Not connected' });
@@ -2329,7 +2503,7 @@ app.post('/api/folders/delete', async (req, res) => {
  */
 app.post('/api/folders/rename', async (req, res) => {
   const { sessionId, oldName, newName } = req.body;
-  const session = await ensureSessionConnected(sessionId);
+  const session = await acquireSession(sessionId, res);
   
   if (!session) {
     return res.status(400).json({ error: 'Not connected' });
@@ -2378,7 +2552,7 @@ app.post('/api/folders/rename', async (req, res) => {
  */
 app.post('/api/emails/move', async (req, res) => {
   const { sessionId, sourceFolder = 'INBOX', targetFolder, uids } = req.body;
-  const session = await ensureSessionConnected(sessionId);
+  const session = await acquireSession(sessionId, res);
   
   if (!session) {
     return res.status(400).json({ error: 'Not connected' });
@@ -2465,7 +2639,7 @@ app.post('/api/emails/move', async (req, res) => {
     }
   } catch (error) {
     console.error('[EmailMove] Error:', error);
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Unknown error' });
+    sendStreamError(res, error);
   }
 });
 
@@ -2475,7 +2649,7 @@ app.post('/api/emails/move', async (req, res) => {
  */
 app.post('/api/emails/content', async (req, res) => {
   const { sessionId, folder = 'INBOX', uid } = req.body;
-  const session = await ensureSessionConnected(sessionId);
+  const session = await acquireSession(sessionId, res);
   
   if (!session) {
     return res.status(400).json({ error: 'Not connected' });
@@ -2736,13 +2910,55 @@ app.delete('/api/user/data', authMiddleware, async (req: Request, res: Response)
 
 const PORT = process.env.PORT || 3000;
 
+let httpServer: ReturnType<typeof app.listen> | null = null;
+let shuttingDown = false;
+
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) {
+    return;
+  }
+  shuttingDown = true;
+
+  console.log(`[Server] Received ${signal}, shutting down...`);
+  clearInterval(healthCheckTimer);
+
+  // Log out every active IMAP session so the provider does not keep
+  // half-open connections around.
+  await Promise.allSettled(
+    [...connections.values()].map((session) => session.connector.disconnect())
+  );
+  connections.clear();
+
+  const forceExit = setTimeout(() => {
+    console.error('[Server] Graceful shutdown timed out, forcing exit');
+    process.exit(1);
+  }, 5000);
+  forceExit.unref();
+
+  if (!httpServer) {
+    process.exit(0);
+  }
+
+  httpServer.close(() => {
+    console.log('[Server] HTTP server closed');
+    process.exit(0);
+  });
+}
+
+process.on('SIGTERM', () => {
+  void shutdown('SIGTERM');
+});
+process.on('SIGINT', () => {
+  void shutdown('SIGINT');
+});
+
 // Initialize default user and start server
 (async () => {
   try {
     // Ensure default admin user exists
     await ensureDefaultUser();
-    
-    app.listen(PORT, () => {
+
+    httpServer = app.listen(PORT, () => {
       console.log(`Yahoo Mail Extractor Web UI running at http://localhost:${PORT}`);
     });
   } catch (error) {

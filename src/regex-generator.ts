@@ -59,13 +59,39 @@ export function escapeSpecialChars(input: string): string {
  * Requirements: 3.1, 3.3
  */
 export function generateFromTarget(target: string): GeneratedPattern {
-  const literal = escapeSpecialChars(target);
+  // A whitespace-only target escapes to whitespace, which validateRegex
+  // intentionally rejects as "empty". Emit explicit whitespace escapes so
+  // the literal pattern stays valid and still matches the original target.
+  const literal = target.trim() === ''
+    ? escapeWhitespaceOnly(target)
+    : escapeSpecialChars(target);
   const suggestions = suggestPatterns(target);
   
   return {
     literal,
     suggestions,
   };
+}
+
+function escapeWhitespaceOnly(input: string): string {
+  return input.replace(/[ \t\n\r\f\v]/g, (char) => {
+    switch (char) {
+      case ' ':
+        return '\\x20';
+      case '\t':
+        return '\\t';
+      case '\n':
+        return '\\n';
+      case '\r':
+        return '\\r';
+      case '\f':
+        return '\\f';
+      case '\v':
+        return '\\v';
+      default:
+        return char;
+    }
+  });
 }
 
 /**
@@ -369,6 +395,14 @@ export interface MatchResult {
 }
 
 export function testRegexMatch(pattern: string, flags: string, content: string): MatchResult {
+  if (!pattern || typeof pattern !== 'string' || pattern.trim() === '') {
+    return { matches: [], positions: [] };
+  }
+
+  if (typeof content !== 'string') {
+    return { matches: [], positions: [] };
+  }
+
   const validation = validateRegex(pattern, flags);
   if (!validation.valid) {
     return { matches: [], positions: [] };

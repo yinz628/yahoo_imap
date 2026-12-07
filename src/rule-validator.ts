@@ -6,7 +6,7 @@
  * Requirements: 4.3, 4.7, 4.8
  */
 
-import { validateRegex } from './regex-generator.js';
+import { validateRegex, testRegexMatch as testRegexMatchImpl, type MatchResult } from './regex-generator.js';
 
 /**
  * Validation result for rule validation
@@ -25,12 +25,9 @@ export interface RuleValidationError {
 }
 
 /**
- * Match result from regex testing
+ * Match result from regex testing (alias of the shared implementation)
  */
-export interface RegexMatchResult {
-  matches: string[];
-  positions: number[];
-}
+export type RegexMatchResult = MatchResult;
 
 /**
  * Partial rule input for validation
@@ -177,59 +174,8 @@ export function validateRuleStructure(rule: PartialRule): RuleValidationResult {
  * Requirements: 4.3
  */
 export function testRegexMatch(pattern: string, flags: string, content: string): RegexMatchResult {
-  const result: RegexMatchResult = {
-    matches: [],
-    positions: [],
-  };
-
-  // Validate inputs
-  if (!pattern || typeof pattern !== 'string' || pattern.trim() === '') {
-    return result;
-  }
-
-  if (typeof content !== 'string') {
-    return result;
-  }
-
-  // Validate regex syntax first
-  const validation = validateRegex(pattern, flags);
-  if (!validation.valid) {
-    return result;
-  }
-
-  try {
-    // Ensure global flag for finding all matches
-    const effectiveFlags = flags.includes('g') ? flags : flags + 'g';
-    const regex = new RegExp(pattern, effectiveFlags);
-
-    let match: RegExpExecArray | null;
-    const maxMatches = 1000; // Safety limit to prevent infinite loops
-    let count = 0;
-    const seenMatches = new Set<string>(); // Track unique matches
-    const caseInsensitive = flags.includes('i');
-
-    while ((match = regex.exec(content)) !== null && count < maxMatches) {
-      const fullMatch = match[0];
-      const matchKey = caseInsensitive ? fullMatch.toLowerCase() : fullMatch;
-      
-      // Only add if not seen before (deduplicate)
-      if (!seenMatches.has(matchKey)) {
-        seenMatches.add(matchKey);
-        result.matches.push(fullMatch);
-        result.positions.push(match.index);
-      }
-      count++;
-
-      // Prevent infinite loop for zero-length matches
-      if (match[0].length === 0) {
-        regex.lastIndex++;
-      }
-    }
-  } catch {
-    // Return empty results on error
-  }
-
-  return result;
+  // Single shared implementation lives in regex-generator.ts.
+  return testRegexMatchImpl(pattern, flags, content);
 }
 
 /**

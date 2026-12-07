@@ -3,6 +3,7 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { v4 as uuidv4 } from 'uuid';
 import crypto from 'crypto';
+import { writeJsonAtomic } from './atomic-json.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -215,9 +216,7 @@ async function readJsonFile<T>(filePath: string, defaultValue: T): Promise<T> {
 }
 
 async function writeJsonFile<T>(filePath: string, data: T): Promise<void> {
-  const dir = dirname(filePath);
-  await ensureDir(dir);
-  await fs.writeFile(filePath, JSON.stringify(data, null, 2), 'utf-8');
+  await writeJsonAtomic(filePath, data);
 }
 
 // Mailbox operations
